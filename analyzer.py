@@ -472,12 +472,32 @@ class Scanner:
         self.max_depth = max_depth
         self.count = 0
         self.t0 = time.time()
+        self.seen_inodes: set = set()   # (st_dev, st_ino) — 하드링크 중복 제거
+        self.hardlink_skipped: int = 0  # 스킵된 하드링크 수 (통계용)
 
     def _tick(self):
         self.count += 1
         if self.count % 1000 == 0:
             elapsed = time.time() - self.t0
             print(f"\r  스캔 중... {self.count:,}개  ({elapsed:.0f}s 경과)   ", end="", flush=True)
+
+    def _file_size(self, e: os.DirEntry) -> int:
+        """파일 크기 반환. 하드링크 중복이면 0 반환.
+
+        DirEntry.stat()은 Windows에서 st_ino=0을 반환하므로
+        os.stat(path)를 직접 호출해 inode 정보를 얻는다.
+        """
+        try:
+            st = os.stat(e.path)
+        except OSError:
+            return 0
+        if st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            if key in self.seen_inodes:
+                self.hardlink_skipped += 1
+                return 0
+            self.seen_inodes.add(key)
+        return st.st_size
 
     def _size_only(self, path: str) -> int:
         """하위 트리 크기만 합산 (max_depth 초과 노드용)."""
@@ -490,7 +510,7 @@ class Scanner:
                         if e.is_symlink():
                             continue
                         if e.is_file(follow_symlinks=False):
-                            total += e.stat().st_size
+                            total += self._file_size(e)
                         elif e.is_dir(follow_symlinks=False):
                             stack.append(e.path)
                     except OSError:
@@ -518,7 +538,7 @@ class Scanner:
                 if e.is_symlink():
                     continue
                 if e.is_file(follow_symlinks=False):
-                    node["size"] += e.stat().st_size
+                    node["size"] += self._file_size(e)
                 elif e.is_dir(follow_symlinks=False):
                     if depth < self.max_depth:
                         child = self.scan(e.path, depth + 1)
@@ -687,6 +707,8 @@ def main():
 
     print(f"\r  완료! 총 {scanner.count:,}개 항목 · {elapsed:.1f}s 소요          ")
     print(f"  전체 크기  {fmt(data['size'])}")
+    if scanner.hardlink_skipped:
+        print(f"  하드링크   {scanner.hardlink_skipped:,}개 중복 제거됨 (실제 디스크 절약)")
     print()
 
     # ── HTML
