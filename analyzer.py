@@ -21,8 +21,8 @@ D3.js 기반 줌어블 선버스트 차트로 디스크 사용량을 시각화�
   -j, --json            원본 트리 데이터를 JSON으로 저장 (.json)
   --no-browser          브라우저 자동 실행 안 함
   --engine E            스캐너 선택: auto(기본) | rust | python
-                        auto 는 scanner-rs 빌드 결과가 있으면 rust 사용
-                        (cd scanner-rs && cargo build --release)
+                        auto 는 winstun-rs 빌드 결과가 있으면 rust 사용
+                        (cd winstun-rs && cargo build --release)
 
 예시:
   python analyzer.py C:\\Users\\me
@@ -46,7 +46,7 @@ sys.setrecursionlimit(5000)
 
 BASE_DIR = Path(__file__).parent
 RESULT_DIR = BASE_DIR / "result"
-RUST_SCANNER = BASE_DIR / "scanner-rs" / "target" / "release" / "winstun-scan.exe"
+RUST_SCANNER = BASE_DIR / "winstun-rs" / "target" / "release" / "winstun.exe"
 
 # ──────────────────────────────────────────────────────────── template
 
@@ -232,10 +232,12 @@ const SIZE = Math.min(W, H) * 0.92;
 const RADIUS = SIZE / 2;
 const LAYERS = 5;
 
-const partition = d3.partition().size([2 * Math.PI, LAYERS]);
 const hierarchy = d3.hierarchy(data)
     .sum(d => (!d.children || d.children.length === 0) ? d.size : 0)
     .sort((a, b) => b.value - a.value);
+// One y unit per tree level, so y0 == depth. Sizing to LAYERS instead would squeeze
+// trees deeper than LAYERS and hide the first ring (arcVisible needs y0 >= 1).
+const partition = d3.partition().size([2 * Math.PI, hierarchy.height + 1]);
 const root = partition(hierarchy);
 root.each(d => d.current = d);
 
@@ -575,20 +577,20 @@ class Scanner:
 
 
 def find_rust_scanner():
-    """빌드된 winstun-scan 실행 파일 경로 (없으면 None)."""
+    """빌드된 winstun.exe 경로 (없으면 None)."""
     if RUST_SCANNER.is_file():
         return str(RUST_SCANNER)
-    return shutil.which("winstun-scan")
+    return shutil.which("winstun")
 
 
 def scan_with_rust(exe: str, root_path: str, depth: int) -> dict:
-    """winstun-scan 으로 스캔. 하드링크 중복 제거는 항상 켜져 있고(파일 ID 기반, 추가 비용 거의 없음)
+    """winstun.exe --scan-json 으로 스캔. 하드링크 중복 제거는 항상 켜져 있고(파일 ID 기반, 추가 비용 거의 없음)
     정션·심볼릭 링크는 따라가지 않는다. 반환값: {"tree", "count", "elapsed", "alloc_total",
     "hardlinks_skipped", "reparse_skipped", "errors"}."""
     fd, tmp = tempfile.mkstemp(suffix=".json", prefix="winstun-")
     os.close(fd)
     try:
-        subprocess.run([exe, root_path, "--depth", str(depth), "--out", tmp], check=True)
+        subprocess.run([exe, root_path, "--depth", str(depth), "--scan-json", tmp], check=True)
         with open(tmp, encoding="utf-8") as f:
             return json.load(f)
     finally:
@@ -724,7 +726,7 @@ def main():
         "--engine",
         choices=("auto", "rust", "python"),
         default="auto",
-        help="scanner backend (default: auto = rust if scanner-rs is built, else python)",
+        help="scanner backend (default: auto = rust if winstun-rs is built, else python)",
     )
     args = parser.parse_args()
 
@@ -750,7 +752,7 @@ def main():
     # ── 스캔
     rust_exe = find_rust_scanner() if args.engine in ("auto", "rust") else None
     if args.engine == "rust" and not rust_exe:
-        print("오류: winstun-scan 이 없습니다. scanner-rs 에서 `cargo build --release` 를 먼저 실행하세요.")
+        print("오류: winstun.exe 가 없습니다. winstun-rs 에서 `cargo build --release` 를 먼저 실행하세요.")
         sys.exit(1)
 
     if rust_exe:

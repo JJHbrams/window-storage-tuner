@@ -1,32 +1,19 @@
-//! winstun-scan — parallel directory scanner for WinSTun.
+//! Parallel NTFS directory scanner.
 //!
-//! Emits the same tree shape as `analyzer.py`'s `Scanner.scan()`
-//! (`{name, path, size, children}`), wrapped with run statistics:
-//!
-//! ```json
-//! {"tree": {...}, "count": 106654, "elapsed": 1.2, "alloc_total": 9690000000,
-//!  "hardlinks_skipped": 812, "reparse_skipped": 3, "errors": 0}
-//! ```
-//!
-//! Why it is fast:
 //! * Directories are listed with `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`,
-//!   which returns ~64 KB of entries per call *including each file's NTFS file ID*.
-//!   Hardlink dedup therefore needs no per-file open (Python's `os.stat()` path does).
+//!   which returns ~64 KB of entries per call *including each file's NTFS file ID*,
+//!   so hardlink dedup needs no per-file open.
 //! * Subdirectories are scanned in parallel with rayon's work-stealing pool.
-//!
-//! Differences from the Python scanner:
 //! * Reparse points that are name surrogates (symlinks, junctions, mount points) are
-//!   skipped. Python only skips true symlinks and follows junctions, which can
-//!   double-count or loop.
-//! * Hardlink dedup is on by default (it is nearly free here). With parallel traversal,
-//!   *which* directory gets credited for a multiply-linked file is not deterministic;
-//!   the total is.
+//!   not followed, so nothing is counted twice through a link.
+//! * With dedup on, *which* directory is credited for a multiply-linked file depends on
+//!   traversal order and is not deterministic; the total is.
 
 use rayon::prelude::*;
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::io::Write;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -49,23 +36,34 @@ const ATTR_REPARSE_POINT: u32 = 0x400;
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 const BUF_BYTES: usize = 64 * 1024;
 
+/// One directory. Same shape as the legacy Python scanner's output.
 #[derive(Serialize)]
-struct Node {
-    name: String,
-    path: String,
-    size: u64,
-    children: Vec<Node>,
+pub struct Node {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub children: Vec<Node>,
 }
 
 #[derive(Serialize)]
-struct Output<'a> {
-    tree: &'a Node,
-    count: u64,
-    elapsed: f64,
-    alloc_total: u64,
-    hardlinks_skipped: u64,
-    reparse_skipped: u64,
-    errors: u64,
+pub struct ScanResult {
+    pub tree: Node,
+    /// Directory entries seen (files + directories + skipped links).
+    pub count: u64,
+    pub elapsed: f64,
+    /// Sum of on-disk allocation of counted files (sparse/compressed files are smaller).
+    pub alloc_total: u64,
+    pub hardlinks_skipped: u64,
+    pub reparse_skipped: u64,
+    /// Directories that could not be opened or listed (usually access denied).
+    pub errors: u64,
+}
+
+pub struct Options {
+    pub max_depth: u32,
+    pub dedup: bool,
+    pub threads: usize,
+    pub progress: bool,
 }
 
 /// Sharded set of NTFS file IDs already counted.
@@ -89,14 +87,12 @@ struct Ctx {
     dedup: bool,
     seen: SeenIds,
     count: AtomicU64,
-    /// Sum of on-disk allocation (sparse/compressed files are smaller than `size`).
     alloc_total: AtomicU64,
     hardlinks_skipped: AtomicU64,
     reparse_skipped: AtomicU64,
     errors: AtomicU64,
 }
 
-/// Wide path for display/JSON (no `\\?\` prefix).
 fn to_display(wide: &[u16]) -> String {
     String::from_utf16_lossy(wide)
 }
@@ -126,7 +122,6 @@ fn long_path(dir: &[u16]) -> Vec<u16> {
 }
 
 /// List one directory. Files are sized (and deduped) here; subdirectories are returned.
-/// Returns (sum of file sizes, subdirectory names).
 fn list_dir(ctx: &Ctx, dir: &[u16], buf: &mut [u64]) -> (u64, Vec<Vec<u16>>) {
     let wpath = long_path(dir);
     let h = unsafe {
@@ -185,7 +180,7 @@ fn list_dir(ctx: &Ctx, dir: &[u16], buf: &mut [u64]) -> (u64, Vec<Vec<u16>>) {
                     ctx.reparse_skipped.fetch_add(1, Relaxed);
                 } else if attrs & ATTR_DIRECTORY != 0 {
                     subdirs.push(name.to_vec());
-                } else if ctx.dedup && !ctx.seen.insert(info.FileId as u64) {
+                } else if ctx.dedup && info.FileId != 0 && !ctx.seen.insert(info.FileId as u64) {
                     ctx.hardlinks_skipped.fetch_add(1, Relaxed);
                 } else {
                     files_total += info.EndOfFile as u64;
@@ -203,7 +198,7 @@ fn list_dir(ctx: &Ctx, dir: &[u16], buf: &mut [u64]) -> (u64, Vec<Vec<u16>>) {
 }
 
 thread_local! {
-    static BUF: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(vec![0u64; BUF_BYTES / 8]);
+    static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; BUF_BYTES / 8]);
 }
 
 fn list_dir_tls(ctx: &Ctx, dir: &[u16]) -> (u64, Vec<Vec<u16>>) {
@@ -216,7 +211,7 @@ fn size_only(ctx: &Ctx, dir: &[u16]) -> u64 {
     files + subdirs.par_iter().map(|n| size_only(ctx, &join(dir, n))).sum::<u64>()
 }
 
-fn scan(ctx: &Ctx, dir: &[u16], name: String, depth: u32) -> Node {
+fn scan_dir(ctx: &Ctx, dir: &[u16], name: String, depth: u32) -> Node {
     let (files, subdirs) = list_dir_tls(ctx, dir);
     let mut children: Vec<Node> = subdirs
         .par_iter()
@@ -224,7 +219,7 @@ fn scan(ctx: &Ctx, dir: &[u16], name: String, depth: u32) -> Node {
             let p = join(dir, n);
             let child_name = to_display(n);
             if depth < ctx.max_depth {
-                scan(ctx, &p, child_name, depth + 1)
+                scan_dir(ctx, &p, child_name, depth + 1)
             } else {
                 let size = size_only(ctx, &p);
                 Node { name: child_name, path: to_display(&p), size, children: Vec::new() }
@@ -237,54 +232,45 @@ fn scan(ctx: &Ctx, dir: &[u16], name: String, depth: u32) -> Node {
     Node { name, path: to_display(dir), size, children }
 }
 
-fn usage() -> ! {
-    eprintln!("usage: winstun-scan <path> [--depth N] [--no-dedup] [--threads N] [--out FILE] [--quiet]");
-    std::process::exit(2);
+/// File system name of the volume holding `path` ("NTFS", "ReFS", "exFAT", ...).
+pub fn filesystem_of(path: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut vol = [0u16; 1024];
+    let mut fs = [0u16; 64];
+    unsafe {
+        if GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) == 0 {
+            return None;
+        }
+        if GetVolumeInformationW(
+            vol.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        ) == 0
+        {
+            return None;
+        }
+    }
+    let n = fs.iter().position(|&c| c == 0).unwrap_or(fs.len());
+    Some(String::from_utf16_lossy(&fs[..n]))
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let mut root: Option<String> = None;
-    let mut depth = 4u32;
-    let mut dedup = true;
-    let mut out: Option<String> = None;
-    let mut threads = 0usize;
-    let mut quiet = false;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--depth" | "-d" => depth = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-            "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-            "--out" | "-o" => out = Some(args.next().unwrap_or_else(|| usage())),
-            "--no-dedup" => dedup = false,
-            "--quiet" | "-q" => quiet = true,
-            "-h" | "--help" => usage(),
-            _ if root.is_none() => root = Some(a),
-            _ => usage(),
-        }
+/// Scan `root` (an absolute directory path without a trailing backslash, except drive roots).
+///
+/// Hardlink dedup is only applied on NTFS: the 64-bit IDs in `FILE_ID_BOTH_DIR_INFO` are
+/// stable and unique there, while FAT/exFAT have no hardlinks and ReFS IDs are 128-bit.
+pub fn scan(root: &str, opts: &Options) -> ScanResult {
+    let dedup = opts.dedup && filesystem_of(root).is_some_and(|fs| fs.eq_ignore_ascii_case("NTFS"));
+    if opts.threads > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(opts.threads).build_global().ok();
     }
-    let root = root.unwrap_or_else(|| ".".into());
-    let abs = match std::path::absolute(&root) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {root}: {e}");
-            std::process::exit(1);
-        }
-    };
-    if !abs.is_dir() {
-        eprintln!("error: '{}' is not a directory", abs.display());
-        std::process::exit(1);
-    }
-    let mut root_str = abs.to_string_lossy().into_owned();
-    // Match pathlib: "C:\x\" -> "C:\x", but keep drive roots ("C:\").
-    while root_str.len() > 3 && root_str.ends_with('\\') {
-        root_str.pop();
-    }
-    if threads > 0 {
-        rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().ok();
-    }
-
     let ctx = Arc::new(Ctx {
-        max_depth: depth,
+        max_depth: opts.max_depth,
         dedup,
         seen: SeenIds::new(),
         count: AtomicU64::new(0),
@@ -296,27 +282,27 @@ fn main() {
 
     let t0 = Instant::now();
     let done = Arc::new(AtomicBool::new(false));
-    let progress = (!quiet).then(|| {
+    let progress = opts.progress.then(|| {
         let (ctx, done) = (ctx.clone(), done.clone());
         std::thread::spawn(move || {
             while !done.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
                 eprint!(
-                    "\r  스캔 중... {}개  ({:.0}s 경과)   ",
-                    ctx.count.load(Relaxed),
+                    "\r  scanning... {} entries  ({:.0}s)   ",
+                    crate::output::thousands(ctx.count.load(Relaxed)),
                     t0.elapsed().as_secs_f64()
                 );
             }
         })
     });
 
-    let root_wide: Vec<u16> = root_str.encode_utf16().collect();
-    // pathlib: Path("C:\\").name == "" -> falls back to the full path.
-    let root_name = std::path::Path::new(&root_str)
+    let root_wide: Vec<u16> = root.encode_utf16().collect();
+    // pathlib semantics: Path("C:\\").name == "" -> fall back to the full path.
+    let root_name = std::path::Path::new(root)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root_str.clone());
-    let tree = scan(&ctx, &root_wide, root_name, 0);
+        .unwrap_or_else(|| root.to_string());
+    let tree = scan_dir(&ctx, &root_wide, root_name, 0);
     let elapsed = t0.elapsed().as_secs_f64();
     done.store(true, Relaxed);
     if let Some(h) = progress {
@@ -324,32 +310,13 @@ fn main() {
         eprint!("\r{:60}\r", "");
     }
 
-    let output = Output {
-        tree: &tree,
+    ScanResult {
+        tree,
         count: ctx.count.load(Relaxed),
         elapsed,
         alloc_total: ctx.alloc_total.load(Relaxed),
         hardlinks_skipped: ctx.hardlinks_skipped.load(Relaxed),
         reparse_skipped: ctx.reparse_skipped.load(Relaxed),
         errors: ctx.errors.load(Relaxed),
-    };
-    let res = match &out {
-        Some(path) => std::fs::File::create(path)
-            .map(std::io::BufWriter::new)
-            .and_then(|mut w| {
-                serde_json::to_writer(&mut w, &output)?;
-                w.flush()
-            }),
-        None => {
-            let stdout = std::io::stdout();
-            let mut w = std::io::BufWriter::new(stdout.lock());
-            serde_json::to_writer(&mut w, &output)
-                .map_err(std::io::Error::from)
-                .and_then(|_| w.flush())
-        }
-    };
-    if let Err(e) = res {
-        eprintln!("error writing output: {e}");
-        std::process::exit(1);
     }
 }

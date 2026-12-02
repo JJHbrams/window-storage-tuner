@@ -1,5 +1,8 @@
 result/
-scanner-rs/target/
+winstun-rs/target/
+winstun-reports/
 __pycache__/
 *.pyc
 .DS_Store
+.vs/
+dist/
