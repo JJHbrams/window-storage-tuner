@@ -20,6 +20,9 @@ D3.js 기반 줌어블 선버스트 차트로 디스크 사용량을 시각화�
                         상위 40개 디렉토리 테이블 + 트리 구조 포함
   -j, --json            원본 트리 데이터를 JSON으로 저장 (.json)
   --no-browser          브라우저 자동 실행 안 함
+  --engine E            스캐너 선택: auto(기본) | rust | python
+                        auto 는 winstun-rs 빌드 결과가 있으면 rust 사용
+                        (cd winstun-rs && cargo build --release)
 
 예시:
   python analyzer.py C:\\Users\\me
@@ -34,12 +37,16 @@ import time
 import datetime
 import webbrowser
 import argparse
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 sys.setrecursionlimit(5000)
 
 BASE_DIR = Path(__file__).parent
 RESULT_DIR = BASE_DIR / "result"
+RUST_SCANNER = BASE_DIR / "winstun-rs" / "target" / "release" / "winstun.exe"
 
 # ──────────────────────────────────────────────────────────── template
 
@@ -225,10 +232,12 @@ const SIZE = Math.min(W, H) * 0.92;
 const RADIUS = SIZE / 2;
 const LAYERS = 5;
 
-const partition = d3.partition().size([2 * Math.PI, LAYERS]);
 const hierarchy = d3.hierarchy(data)
     .sum(d => (!d.children || d.children.length === 0) ? d.size : 0)
     .sort((a, b) => b.value - a.value);
+// One y unit per tree level, so y0 == depth. Sizing to LAYERS instead would squeeze
+// trees deeper than LAYERS and hide the first ring (arcVisible needs y0 >= 1).
+const partition = d3.partition().size([2 * Math.PI, hierarchy.height + 1]);
 const root = partition(hierarchy);
 root.each(d => d.current = d);
 
@@ -468,16 +477,44 @@ def make_stem(root_path: str) -> str:
 # ──────────────────────────────────────────────────────────── scanner
 
 class Scanner:
-    def __init__(self, max_depth: int = 4):
+    def __init__(self, max_depth: int = 4, dedup_hardlinks: bool = False):
         self.max_depth = max_depth
+        self.dedup_hardlinks = dedup_hardlinks
         self.count = 0
         self.t0 = time.time()
+        self.seen_inodes: set = set()   # (st_dev, st_ino) — 하드링크 중복 제거
+        self.hardlink_skipped: int = 0  # 스킵된 하드링크 수 (통계용)
 
     def _tick(self):
         self.count += 1
         if self.count % 1000 == 0:
             elapsed = time.time() - self.t0
             print(f"\r  스캔 중... {self.count:,}개  ({elapsed:.0f}s 경과)   ", end="", flush=True)
+
+    def _file_size(self, e: os.DirEntry) -> int:
+        """파일 크기 반환. --dedup-hardlinks 사용 시 하드링크 중복이면 0 반환.
+
+        os.stat(path)로 진짜 inode를 얻는 건 파일마다 별도 syscall이 필요해
+        링크가 많은 트리(conda envs 등)에서 최대 10배 느려진다. 기본값은
+        DirEntry가 scandir 시 캐싱해둔 e.stat()을 그대로 써서 빠르게 처리하고,
+        --dedup-hardlinks 옵션을 켰을 때만 정확한 dedup을 수행한다.
+        """
+        if not self.dedup_hardlinks:
+            try:
+                return e.stat().st_size
+            except OSError:
+                return 0
+        try:
+            st = os.stat(e.path)
+        except OSError:
+            return 0
+        if st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            if key in self.seen_inodes:
+                self.hardlink_skipped += 1
+                return 0
+            self.seen_inodes.add(key)
+        return st.st_size
 
     def _size_only(self, path: str) -> int:
         """하위 트리 크기만 합산 (max_depth 초과 노드용)."""
@@ -490,7 +527,7 @@ class Scanner:
                         if e.is_symlink():
                             continue
                         if e.is_file(follow_symlinks=False):
-                            total += e.stat().st_size
+                            total += self._file_size(e)
                         elif e.is_dir(follow_symlinks=False):
                             stack.append(e.path)
                     except OSError:
@@ -518,7 +555,7 @@ class Scanner:
                 if e.is_symlink():
                     continue
                 if e.is_file(follow_symlinks=False):
-                    node["size"] += e.stat().st_size
+                    node["size"] += self._file_size(e)
                 elif e.is_dir(follow_symlinks=False):
                     if depth < self.max_depth:
                         child = self.scan(e.path, depth + 1)
@@ -537,6 +574,27 @@ class Scanner:
 
         node["children"].sort(key=lambda x: x["size"], reverse=True)
         return node
+
+
+def find_rust_scanner():
+    """빌드된 winstun.exe 경로 (없으면 None)."""
+    if RUST_SCANNER.is_file():
+        return str(RUST_SCANNER)
+    return shutil.which("winstun")
+
+
+def scan_with_rust(exe: str, root_path: str, depth: int) -> dict:
+    """winstun.exe --scan-json 으로 스캔. 하드링크 중복 제거는 항상 켜져 있고(파일 ID 기반, 추가 비용 거의 없음)
+    정션·심볼릭 링크는 따라가지 않는다. 반환값: {"tree", "count", "elapsed", "alloc_total",
+    "hardlinks_skipped", "reparse_skipped", "errors"}."""
+    fd, tmp = tempfile.mkstemp(suffix=".json", prefix="winstun-")
+    os.close(fd)
+    try:
+        subprocess.run([exe, root_path, "--depth", str(depth), "--scan-json", tmp], check=True)
+        with open(tmp, encoding="utf-8") as f:
+            return json.load(f)
+    finally:
+        os.unlink(tmp)
 
 
 # ──────────────────────────────────────────────────────────── html
@@ -658,6 +716,18 @@ def main():
     parser.add_argument("--report", "-r", action="store_true", help="generate markdown report for LLM analysis")
     parser.add_argument("--json", "-j", action="store_true", help="export raw tree data as JSON")
     parser.add_argument("--no-browser", action="store_true", help="skip opening browser")
+    parser.add_argument(
+        "--dedup-hardlinks",
+        action="store_true",
+        help="python engine only: hardlink dedup via os.stat() inode check (up to ~10x slower). "
+             "The rust engine always dedups at no extra cost.",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=("auto", "rust", "python"),
+        default="auto",
+        help="scanner backend (default: auto = rust if winstun-rs is built, else python)",
+    )
     args = parser.parse_args()
 
     root_path = str(Path(args.path).resolve())
@@ -680,13 +750,39 @@ def main():
     print()
 
     # ── 스캔
-    scanner = Scanner(max_depth=args.depth)
-    t0 = time.time()
-    data = scanner.scan(root_path)
-    elapsed = time.time() - t0
+    rust_exe = find_rust_scanner() if args.engine in ("auto", "rust") else None
+    if args.engine == "rust" and not rust_exe:
+        print("오류: winstun.exe 가 없습니다. winstun-rs 에서 `cargo build --release` 를 먼저 실행하세요.")
+        sys.exit(1)
 
-    print(f"\r  완료! 총 {scanner.count:,}개 항목 · {elapsed:.1f}s 소요          ")
-    print(f"  전체 크기  {fmt(data['size'])}")
+    if rust_exe:
+        t0 = time.time()
+        try:
+            res = scan_with_rust(rust_exe, root_path, args.depth)
+        except (OSError, subprocess.CalledProcessError, ValueError) as e:
+            print(f"오류: rust 스캐너 실패 ({e})")
+            sys.exit(1)
+        elapsed = time.time() - t0
+        data, count = res["tree"], res["count"]
+        print(f"\r  완료! 총 {count:,}개 항목 · {elapsed:.1f}s 소요 [rust]          ")
+        print(f"  전체 크기  {fmt(data['size'])}  (디스크 할당 {fmt(res['alloc_total'])})")
+        if res["hardlinks_skipped"]:
+            print(f"  하드링크   {res['hardlinks_skipped']:,}개 중복 제거됨")
+        if res["reparse_skipped"]:
+            print(f"  링크       정션·심볼릭 링크 {res['reparse_skipped']:,}개는 따라가지 않음")
+        if res["errors"]:
+            print(f"  접근 실패  {res['errors']:,}개 디렉토리 (권한 등)")
+    else:
+        scanner = Scanner(max_depth=args.depth, dedup_hardlinks=args.dedup_hardlinks)
+        t0 = time.time()
+        data = scanner.scan(root_path)
+        elapsed = time.time() - t0
+        count = scanner.count
+
+        print(f"\r  완료! 총 {count:,}개 항목 · {elapsed:.1f}s 소요 [python]          ")
+        print(f"  전체 크기  {fmt(data['size'])}")
+        if scanner.hardlink_skipped:
+            print(f"  하드링크   {scanner.hardlink_skipped:,}개 중복 제거됨 (실제 디스크 절약)")
     print()
 
     # ── HTML
@@ -696,7 +792,7 @@ def main():
     # ── Markdown report
     if args.report:
         out_md = out_html.with_suffix(".md")
-        out_md.write_text(generate_report(data, root_path, scanner.count, elapsed), encoding="utf-8")
+        out_md.write_text(generate_report(data, root_path, count, elapsed), encoding="utf-8")
         print(f"  [Report]  {out_md.name}")
 
     # ── JSON
